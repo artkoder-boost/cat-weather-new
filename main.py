@@ -60,6 +60,7 @@ from api.uploads import (
     register_upload_jobs,
     setup_upload_routes,
 )
+from caption_extract import extract_gps_datetime_from_caption
 from data_access import (
     Asset,
     DataAccess,
@@ -6720,6 +6721,65 @@ class Bot:
                     tg_chat_id,
                 )
                 return
+
+            # Extract GPS and datetime from caption if present
+            caption = info.get("caption")
+            kind = info.get("kind")
+            extracted_latitude = None
+            extracted_longitude = None
+            extracted_datetime = None
+
+            if caption and kind == "photo" and self.openai:
+                try:
+                    extracted = await extract_gps_datetime_from_caption(
+                        caption,
+                        openai_client=self.openai,
+                        model="gpt-4o-mini",
+                    )
+
+                    # If GPS/datetime extracted, enrich metadata
+                    if extracted and (
+                        extracted.get("latitude") is not None
+                        or extracted.get("datetime") is not None
+                    ):
+                        metadata = info.get("metadata") or {}
+
+                        # Add extracted GPS to metadata like EXIF GPS
+                        if (
+                            extracted.get("latitude") is not None
+                            and extracted.get("longitude") is not None
+                        ):
+                            extracted_latitude = extracted["latitude"]
+                            extracted_longitude = extracted["longitude"]
+                            metadata["latitude"] = extracted_latitude
+                            metadata["longitude"] = extracted_longitude
+                            metadata["gps_source"] = "caption_extraction"
+                            logging.info(
+                                "Caption GPS extracted for asset message_id=%s: lat=%s lon=%s confidence=%s",
+                                message_id,
+                                extracted_latitude,
+                                extracted_longitude,
+                                extracted.get("confidence"),
+                            )
+
+                        # Add extracted datetime to metadata like EXIF datetime
+                        if extracted.get("datetime") is not None:
+                            extracted_datetime = extracted["datetime"]
+                            metadata["captured_at"] = extracted_datetime
+                            metadata["datetime_source"] = "caption_extraction"
+                            logging.info(
+                                "Caption datetime extracted for asset message_id=%s: datetime=%s confidence=%s",
+                                message_id,
+                                extracted_datetime,
+                                extracted.get("confidence"),
+                            )
+
+                        info["metadata"] = metadata
+                except Exception:
+                    logging.exception(
+                        "Failed to extract GPS/datetime from caption for message %s", message_id
+                    )
+
             origin = "recognition" if is_recognition_channel else "weather"
             asset_id = self.add_asset(
                 message_id,
@@ -6738,6 +6798,56 @@ class Bot:
                 forward_from_chat=info.get("forward_from_chat"),
                 origin=origin,
             )
+
+            # Update asset with extracted GPS coordinates and datetime
+            if asset_id and (extracted_latitude is not None or extracted_datetime is not None):
+                update_kwargs: dict[str, Any] = {}
+                if extracted_latitude is not None:
+                    update_kwargs["latitude"] = extracted_latitude
+                if extracted_longitude is not None:
+                    update_kwargs["longitude"] = extracted_longitude
+                if extracted_latitude is not None and extracted_longitude is not None:
+                    update_kwargs["exif_present"] = True
+
+                # Compute shot_at_utc and shot_doy from extracted datetime
+                if extracted_datetime is not None:
+                    try:
+                        # Parse the datetime string
+                        dt_str = extracted_datetime.replace("Z", "+00:00")
+                        dt_parsed = datetime.fromisoformat(dt_str)
+                        if dt_parsed.tzinfo is None:
+                            # Assume Kaliningrad timezone if no timezone specified
+                            kaliningrad_tz = ZoneInfo("Europe/Kaliningrad")
+                            dt_parsed = dt_parsed.replace(tzinfo=kaliningrad_tz)
+
+                        # Convert to UTC and compute shot_at_utc
+                        dt_utc = dt_parsed.astimezone(UTC)
+                        update_kwargs["shot_at_utc"] = int(dt_utc.timestamp())
+
+                        # Compute shot_doy in local timezone
+                        dt_local = dt_utc.astimezone(ZoneInfo("Europe/Kaliningrad"))
+                        update_kwargs["shot_doy"] = dt_local.timetuple().tm_yday
+                        update_kwargs["photo_doy"] = dt_local.timetuple().tm_yday
+
+                        logging.info(
+                            "Computed shot_at_utc=%s shot_doy=%s from extracted datetime",
+                            update_kwargs["shot_at_utc"],
+                            update_kwargs["shot_doy"],
+                        )
+                    except Exception:
+                        logging.exception(
+                            "Failed to compute shot_at_utc from extracted datetime %s",
+                            extracted_datetime,
+                        )
+
+                if update_kwargs:
+                    self.data.update_asset(asset_id, **update_kwargs)
+                    logging.info(
+                        "Updated asset %s with extracted caption data: %s",
+                        asset_id,
+                        update_kwargs,
+                    )
+
             if asset_id and is_recognition_channel:
                 self._schedule_ingest_job(asset_id, reason="new_message")
             return
